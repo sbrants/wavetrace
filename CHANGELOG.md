@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **False 0/min after wave 1800:** a zero is no longer recorded where your recent runs were earning coins. The last known rate is kept instead.
+- **Changing the type of the run being scanned** now compares its coin/min with runs of the new type straight away.
+
 ---
 
 ## [0.4.27] — 2026-12-04

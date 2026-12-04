@@ -365,8 +365,15 @@ pub fn set_run_comment(run_id: String, comment: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_run_type(run_id: String, run_type: String) -> Result<(), String> {
-    db::set_run_type(&conn()?, &run_id, &run_type).map_err(|e| e.to_string())
+pub fn set_run_type(
+    run_id: String,
+    run_type: String,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let conn = conn()?;
+    db::set_run_type(&conn, &run_id, &run_type).map_err(|e| e.to_string())?;
+    state.scanner.on_run_type_changed(&conn, &run_id, &run_type);
+    Ok(())
 }
 
 #[tauri::command]

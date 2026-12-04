@@ -88,8 +88,8 @@ fn split_number_suffix(text: &str) -> Option<(f64, String)> {
 /// on the assumption they were total-balance OCR with a spurious "/min" — but
 /// real accounts legitimately reach 1q/min and far beyond (players report
 /// rates past 1s/min), so a static per-suffix cutoff can't tell the two apart.
-/// That disambiguation now lives in `CoinRateTracker`, which has the recent
-/// rate history a stateless parser doesn't.
+/// That disambiguation lives in the state machine (`DebouncedCoinRate` and
+/// `CoinHistory`), which has the rate history a stateless parser doesn't.
 fn is_plausible_rate(body: &str, raw: &str) -> bool {
     let Some((_num, suffix)) = split_number_suffix(body) else {
         return false;
@@ -2112,6 +2112,14 @@ mod tests {
         assert_eq!(parse_coin_anchor_crop("@ O/min"), CoinReading::Rate(0.0));
     }
 
+    /// Without any suffix left the parser can only assume T; `CoinHistory` corrects it.
+    #[test]
+    fn coin_anchor_crop_assumes_t_without_suffix() {
+        assert_eq!(parse_coin_anchor_crop("@ 9.63"), CoinReading::Rate(9.63e12));
+        assert_eq!(parse_coin_anchor_crop("@ 8.59 in"), CoinReading::Rate(8.59e12));
+        assert_eq!(parse_coin_anchor_crop("8.09Q"), CoinReading::Unreadable);
+    }
+
     /// Real captures: these used to fall through to "no suffix means T".
     #[test]
     fn coin_anchor_crop_keeps_visible_q_suffix() {
@@ -2165,7 +2173,7 @@ mod tests {
     /// (30q+) — real accounts legitimately sustain rates from ~1q up through
     /// tier-18+ 30q+ and beyond (players report past 1s/min). Distinguishing a
     /// genuine low-magnitude rate from a misread total balance now happens in
-    /// `CoinRateTracker` (recent-history continuity), not here.
+    /// `DebouncedCoinRate` and `CoinHistory`, not here.
     #[test]
     fn accepts_q_per_min_rates_at_any_magnitude() {
         for (line, expected) in [
