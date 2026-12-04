@@ -15,6 +15,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **First readings of a run:** the previous run's final rate no longer carries into the next run.
 - **Coin OCR:** a visible q or Q is no longer read as T, and a total balance such as 8.09Q is no longer recorded as a rate.
 
+### Security
+
+- Updated dependencies with known vulnerabilities, including the zip library that reads backups and the platform-tools download.
+
 ---
 
 ## [0.4.26] — 2026-11-03
