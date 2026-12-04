@@ -3,6 +3,7 @@
 //! Pure logic: consumes classified poll results, emits actions for the
 //! storage layer. No I/O here so everything is unit-testable.
 
+use crate::coin_history::{same_suffix_tier, suffix_tier_gap, CoinHistory};
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -310,7 +311,11 @@ struct DebouncedCoinRate {
 }
 
 impl DebouncedCoinRate {
-    fn feed(&mut self, value: Option<f64>) -> Option<f64> {
+    /// `expected` is what recent runs earned at this wave, when known. It takes
+    /// precedence over this run's own baseline for picking the suffix tier: a baseline
+    /// that is itself wrong would otherwise rescale every correct reading to match and
+    /// so never be corrected.
+    fn feed(&mut self, value: Option<f64>, expected: Option<f64>) -> Option<f64> {
         let Some(mut v) = value else {
             return self.confirmed;
         };
@@ -318,7 +323,9 @@ impl DebouncedCoinRate {
             .confirmed
             .filter(|&c| c > 0.0)
             .or(self.last_nonzero_confirmed);
-        if let Some(cur) = reference {
+        if let Some(exp) = expected {
+            v = recover_suffix_tier_from_history(v, exp);
+        } else if let Some(cur) = reference {
             v = recover_dropped_suffix_tier(v, cur);
         }
         let same = self
@@ -340,7 +347,16 @@ impl DebouncedCoinRate {
         while self.window.len() > COIN_MEDIAN_WINDOW {
             self.window.pop_front();
         }
-        let needed = if reference.is_some_and(|cur| is_outlier_against(v, cur)) {
+        let fits_history = expected.map(|exp| v == 0.0 || same_suffix_tier(v, exp));
+        // This run's baseline is in the wrong tier: don't make correct readings
+        // clear the spike bar to replace it.
+        let baseline_is_wrong = fits_history == Some(true)
+            && reference
+                .zip(expected)
+                .is_some_and(|(cur, exp)| !same_suffix_tier(cur, exp));
+        let suspicious = fits_history == Some(false)
+            || reference.is_some_and(|cur| is_outlier_against(v, cur));
+        let needed = if suspicious && !baseline_is_wrong {
             3
         } else {
             DEBOUNCE
@@ -432,6 +448,20 @@ fn recover_dropped_suffix_tier(v: f64, confirmed: f64) -> f64 {
     // ordinary large-but-real jump (or an unrelated garbled misread) from
     // getting rescaled into something that merely looks plausible by luck.
     if (0.2..=5.0).contains(&(rescaled / confirmed)) {
+        rescaled
+    } else {
+        v
+    }
+}
+
+/// Same idea as [`recover_dropped_suffix_tier`], against recent runs at this wave.
+/// The band is wider because runs vary more from each other than polls do.
+fn recover_suffix_tier_from_history(v: f64, expected: f64) -> f64 {
+    if v <= 0.0 {
+        return v;
+    }
+    let rescaled = v * 1000f64.powf(suffix_tier_gap(v, expected));
+    if (0.1..=10.0).contains(&(rescaled / expected)) {
         rescaled
     } else {
         v
@@ -626,6 +656,7 @@ pub struct RunStateMachine {
     wave: Debounced,
     tier: Debounced,
     coin_rate: DebouncedCoinRate,
+    coin_history: CoinHistory,
     wave_skip: WaveSkipTracker,
     run: Option<ActiveRun>,
     last_coin_rate: Option<f64>,
@@ -659,6 +690,7 @@ impl RunStateMachine {
             wave: Debounced::default(),
             tier: Debounced::default(),
             coin_rate: DebouncedCoinRate::default(),
+            coin_history: CoinHistory::default(),
             wave_skip: WaveSkipTracker::default(),
             run: None,
             last_coin_rate: None,
@@ -677,6 +709,15 @@ impl RunStateMachine {
 
     pub fn has_active_run(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub fn active_run_type(&self) -> Option<RunType> {
+        self.run.as_ref().map(|r| r.run_type)
+    }
+
+    /// Recent runs of the active run's type, to validate coin/min readings against.
+    pub fn set_coin_history(&mut self, history: CoinHistory) {
+        self.coin_history = history;
     }
 
     pub fn live_state(&self) -> LiveState {
@@ -840,7 +881,13 @@ impl RunStateMachine {
 
         match input.coin {
             CoinReading::Rate(v) => {
-                if let Some(confirmed) = self.coin_rate.feed(Some(v)) {
+                let expected = self
+                    .tier
+                    .confirmed
+                    .or(self.last_seen_tier)
+                    .zip(self.wave.confirmed.or(self.last_seen_wave))
+                    .and_then(|(tier, wave)| self.coin_history.expected(tier, wave));
+                if let Some(confirmed) = self.coin_rate.feed(Some(v), expected) {
                     self.last_coin_rate = Some(confirmed);
                 }
                 if let Some(d) = self.coin_rate.display() {
@@ -878,6 +925,11 @@ impl RunStateMachine {
             // Reset debounce so a stale confirmed wave can't restart the run
             // before the game actually shows wave 1 again.
             self.wave = Debounced::default();
+            // The next run starts from a far lower rate. Carrying this run's final
+            // rate over made its first readings look 1000x too small.
+            self.coin_rate = DebouncedCoinRate::default();
+            self.last_coin_rate = None;
+            self.last_seen_coin = None;
             self.tournament_seen = false;
             self.dissonance_seen.reset();
             return actions;
@@ -1260,6 +1312,7 @@ fn average_coin_samples(samples: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coin_history::RunCurve;
 
     fn p(mode: GameMode, tier: u32, wave: u32, coin: CoinReading) -> PollInput {
         PollInput {
@@ -1655,6 +1708,70 @@ mod tests {
              recovered against the pre-crash baseline, not confirmed at face \
              value, got {reported}"
         );
+    }
+
+    fn history(points: &[(u32, f64)]) -> CoinHistory {
+        let run = RunCurve {
+            tier: Some(18),
+            points: points.to_vec(),
+        };
+        CoinHistory::new(vec![run; 3])
+    }
+
+    /// Real capture: the previous run ended at 11.7q/min, the next showed 0/min until
+    /// wave 1800 and then a genuine 44T/min — rescaled to 44q because of the stale
+    /// baseline, leaving the whole run 1000x too high.
+    #[test]
+    fn coin_rate_baseline_does_not_carry_into_next_run() {
+        let mut sm = RunStateMachine::new();
+        feed2(&mut sm, p(GameMode::Normal, 18, 1, CoinReading::Rate(11.7e15)));
+        feed2(&mut sm, p(GameMode::EndOfRun, 18, 1, CoinReading::Unreadable));
+        for _ in 0..4 {
+            sm.poll(p(GameMode::Normal, 18, 1, CoinReading::Rate(0.0)));
+        }
+        feed2(&mut sm, p(GameMode::Normal, 18, 2, CoinReading::Rate(44.3e12)));
+        assert_eq!(sm.live_state().coin_per_minute, Some(44.3e12));
+    }
+
+    /// A run already locked 1000x too high (or low) recovers once recent runs are known.
+    #[test]
+    fn coin_rate_history_releases_wrong_lock() {
+        for wrong in [10.6e18, 10.6e12] {
+            let mut sm = RunStateMachine::new();
+            feed2(&mut sm, p(GameMode::Normal, 18, 1, CoinReading::Rate(wrong)));
+            assert_eq!(sm.live_state().coin_per_minute, Some(wrong));
+            sm.set_coin_history(history(&[(1, 9.0e15)]));
+            feed2(&mut sm, p(GameMode::Normal, 18, 1, CoinReading::Rate(10.6e15)));
+            assert_eq!(sm.live_state().coin_per_minute, Some(10.6e15));
+        }
+    }
+
+    /// With history, even a run's very first readings are placed in the right tier,
+    /// and a genuine low early-run rate is left alone.
+    #[test]
+    fn coin_rate_history_is_wave_aware() {
+        let mut sm = RunStateMachine::new();
+        sm.set_coin_history(history(&[(1, 20.0e12), (500, 9.0e15)]));
+        feed2(&mut sm, p(GameMode::Normal, 18, 1, CoinReading::Rate(0.0)));
+        feed2(&mut sm, p(GameMode::Normal, 18, 2, CoinReading::Rate(44.0e12)));
+        assert_eq!(sm.live_state().coin_per_minute, Some(44.0e12));
+        feed2(&mut sm, p(GameMode::Normal, 18, 500, CoinReading::Unreadable));
+        for _ in 0..3 {
+            sm.poll(p(GameMode::Normal, 18, 500, CoinReading::Rate(8.0e12)));
+        }
+        assert_eq!(sm.live_state().coin_per_minute, Some(8.0e15));
+    }
+
+    /// Real capture: resuming mid-run, the first two reads both lost the suffix.
+    #[test]
+    fn coin_rate_history_applies_from_first_poll_after_resume() {
+        let mut sm = RunStateMachine::new();
+        sm.resume_from_db(RunType::Farming, 500, Some(18), None);
+        sm.set_coin_history(history(&[(500, 9.0e15)]));
+        for rate in [9.62e12, 9.63e12] {
+            sm.poll(p(GameMode::Normal, 18, 505, CoinReading::Rate(rate)));
+            assert!(sm.live_state().coin_per_minute.unwrap() > 9.0e15);
+        }
     }
 
     #[test]

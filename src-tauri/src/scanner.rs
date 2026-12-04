@@ -239,6 +239,7 @@ impl Scanner {
             apply_actions(&conn, &self.current_run_id, &start_actions, &log_path);
             notify_scanner_actions(&app, &start_actions, None, NotifyFrameContext::default());
         }
+        refresh_coin_history(&conn, &self.machine);
 
         let running = self.running.clone();
         let machine = self.machine.clone();
@@ -473,6 +474,7 @@ impl Scanner {
                             if !actions.is_empty() {
                                 stages.enter(Stage::Persisting);
                                 apply_actions(&conn, &current_run_id, &actions, &log_path);
+                                refresh_coin_history_on_start(&conn, &machine, &actions);
                                 stages.enter(Stage::Notifying);
                                 notify_scanner_actions(&app, &actions, Some(&full), frame_ctx);
                             }
@@ -885,6 +887,7 @@ fn apply_pipeline_result(
             if !actions.is_empty() {
                 stages.enter(Stage::Persisting);
                 apply_actions(conn, current_run_id, &actions, log_path);
+                refresh_coin_history_on_start(conn, machine, &actions);
                 stages.enter(Stage::Notifying);
                 notify_scanner_actions(app, &actions, Some(&full), frame_ctx);
             }
@@ -991,6 +994,31 @@ pub fn apply_actions(
         } else if matches!(action, Action::WaveSkip { .. }) {
             db::append_app_log(&format!("Recorded {action:?}"));
         }
+    }
+}
+
+/// Load recent runs of the active run's type so coin/min can be checked against them.
+fn refresh_coin_history(conn: &rusqlite::Connection, machine: &Arc<Mutex<RunStateMachine>>) {
+    let run_type = machine.lock().unwrap().active_run_type();
+    let Some(run_type) = run_type else {
+        return;
+    };
+    match db::recent_coin_history(conn, run_type.as_str()) {
+        Ok(history) => machine.lock().unwrap().set_coin_history(history),
+        Err(e) => db::append_app_log(&format!("could not load coin/min history: {e}")),
+    }
+}
+
+fn refresh_coin_history_on_start(
+    conn: &rusqlite::Connection,
+    machine: &Arc<Mutex<RunStateMachine>>,
+    actions: &[Action],
+) {
+    if actions
+        .iter()
+        .any(|a| matches!(a, Action::StartRun { .. }))
+    {
+        refresh_coin_history(conn, machine);
     }
 }
 

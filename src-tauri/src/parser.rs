@@ -95,10 +95,7 @@ fn is_plausible_rate(body: &str, raw: &str) -> bool {
         return false;
     };
     // Cash /min line ($ stripped by OCR): "6.9M/min" — not the coin rate.
-    if !has_coin_icon_prefix(raw) && !is_rate_tier_suffix(&suffix) {
-        return false;
-    }
-    true
+    has_coin_icon_prefix(raw) || is_rate_tier_suffix(&suffix)
 }
 
 /// Fix common OCR confusions inside numeric coin bodies (e.g. `3A8T` -> `348T`).
@@ -423,10 +420,7 @@ fn is_plausible_balance_fragment(fragment: &str, full_line: &str) -> bool {
         }
         return true;
     }
-    if has_coin_icon_prefix(full_line) && matches!(suffix.as_str(), "q" | "Q") {
-        return true;
-    }
-    false
+    has_coin_icon_prefix(full_line) && matches!(suffix.as_str(), "q" | "Q")
 }
 
 /// Parse a total-coin balance from OCR when `/min` is absent (Goal.md `total_coin`).
@@ -554,6 +548,27 @@ pub fn parse_coin_anchor_crop(raw: &str) -> CoinReading {
     }
     if end == 0 {
         return CoinReading::Unreadable;
+    }
+    // A q/Q that is right there must not be replaced by the "no suffix means T"
+    // fallback below. Followed by a mangled "/min" ("10.5q/", "1.01q7min", "10.2q/rÅb")
+    // it is a rate; on its own ("8.09Q", "8.09Q o") it is the total balance.
+    if let Some(suffix @ ('q' | 'Q')) = text[end..].chars().next() {
+        let value = parse_number_with_suffix(&text[..end + 1]);
+        let tail = &text[end + 1..];
+        return match value {
+            Some(v) if has_coin_icon_prefix(raw) => {
+                let junk_per_min = tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '|' | '('));
+                if (junk_per_min && suffix == 'q') || tail.contains(['/', '\\']) {
+                    CoinReading::Rate(v)
+                } else {
+                    CoinReading::Total(v)
+                }
+            }
+            _ => CoinReading::Unreadable,
+        };
     }
     let mut token = text[..end].to_string();
     if let Some((num, suffix)) = split_number_suffix(&token) {
@@ -2095,6 +2110,22 @@ mod tests {
             CoinReading::Rate(68.8e12)
         );
         assert_eq!(parse_coin_anchor_crop("@ O/min"), CoinReading::Rate(0.0));
+    }
+
+    /// Real captures: these used to fall through to "no suffix means T".
+    #[test]
+    fn coin_anchor_crop_keeps_visible_q_suffix() {
+        for (line, expected) in [
+            ("@ 10.5q/", CoinReading::Rate(10.5e15)),
+            ("@10.2q/rÅb", CoinReading::Rate(10.2e15)),
+            ("@ 1.01q7min", CoinReading::Rate(1.01e15)),
+            ("@11.7q4n", CoinReading::Rate(11.7e15)),
+            ("@ 8.09Q", CoinReading::Total(8.09e18)),
+            ("@ 8.09Q o", CoinReading::Total(8.09e18)),
+            ("@ 8.19Q--", CoinReading::Total(8.19e18)),
+        ] {
+            assert_eq!(parse_coin_anchor_crop(line), expected, "{line}");
+        }
     }
 
     #[test]
