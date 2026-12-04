@@ -1220,6 +1220,52 @@ mod tests {
     }
 
     #[test]
+    fn recent_coin_history_limits() {
+        let add = |conn: &Connection, waves: i64, tier: Option<i64>, rate: f64, hours: i64| {
+            let id = start_run(conn, "farming").unwrap();
+            for wave in 1..=waves {
+                insert_snapshot(conn, &id, wave, tier, Some(rate), None, None, None).unwrap();
+            }
+            end_run(conn, &id, Some(waves), None).unwrap();
+            let started = (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+            conn.execute(
+                "UPDATE runs SET started_at = ?2 WHERE id = ?1",
+                params![id, started],
+            )
+            .unwrap();
+        };
+        let expected = |conn: &Connection| {
+            recent_coin_history(conn, "farming")
+                .unwrap()
+                .expected(18, 30)
+        };
+
+        // Only the newest MAX_RUNS count: older ones would otherwise outvote them.
+        let conn = open_in_memory().unwrap();
+        for i in 0..coin_history::MAX_RUNS as i64 {
+            add(&conn, 60, Some(18), 5.0, i);
+            add(&conn, 60, Some(18), 7.0e9, 50 + i);
+            add(&conn, 60, Some(18), 7.0e9, 60 + i);
+        }
+        // Tier comes from the snapshots, since these runs have no peak_tier.
+        assert_eq!(expected(&conn), Some(5.0));
+
+        // MIN_SNAPSHOTS: short runs are ignored.
+        let conn = open_in_memory().unwrap();
+        for i in 0..3 {
+            add(&conn, coin_history::MIN_SNAPSHOTS - 1, Some(18), 5.0, i);
+        }
+        assert_eq!(expected(&conn), None);
+
+        // A run whose tier was never read can't be compared.
+        let conn = open_in_memory().unwrap();
+        for i in 0..3 {
+            add(&conn, 60, None, 5.0, i);
+        }
+        assert_eq!(expected(&conn), None);
+    }
+
+    #[test]
     fn latest_open_run_returns_most_recent_open() {
         let conn = open_in_memory().unwrap();
         assert!(latest_open_run(&conn).unwrap().is_none());

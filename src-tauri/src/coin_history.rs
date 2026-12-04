@@ -27,7 +27,7 @@ pub struct RunCurve {
 }
 
 impl RunCurve {
-    /// Rate at the snapshot nearest to `wave`, if one is close enough and positive.
+    /// Rate at the snapshot nearest to `wave`, if one is close enough.
     fn rate_near(&self, wave: u32) -> Option<f64> {
         let after = self.points.partition_point(|&(w, _)| w < wave);
         let before = after.checked_sub(1).and_then(|i| self.points.get(i));
@@ -35,7 +35,7 @@ impl RunCurve {
             .into_iter()
             .flatten()
             .min_by_key(|(w, _)| w.abs_diff(wave))
-            .filter(|(w, rate)| w.abs_diff(wave) <= MAX_WAVE_DISTANCE && *rate > 0.0)
+            .filter(|(w, _)| w.abs_diff(wave) <= MAX_WAVE_DISTANCE)
             .map(|&(_, rate)| rate)
     }
 }
@@ -55,6 +55,7 @@ impl CoinHistory {
 
     /// Typical rate of recent runs on this tier at this wave. `None` when there is too
     /// little data, or when the runs disagree about the suffix tier with no majority.
+    /// Runs at zero count against: some run types genuinely earn nothing.
     pub fn expected(&self, tier: u32, wave: u32) -> Option<f64> {
         let mut rates: Vec<f64> = self
             .runs
@@ -62,13 +63,15 @@ impl CoinHistory {
             .filter(|run| run.tier == Some(tier))
             .filter_map(|run| run.rate_near(wave))
             .collect();
+        let runs_here = rates.len();
+        rates.retain(|&r| r > 0.0);
         rates.sort_by(f64::total_cmp);
         let median = *rates.get(rates.len() / 2)?;
         let agreeing = rates
             .iter()
             .filter(|&&r| same_suffix_tier(r, median))
             .count();
-        (agreeing >= MIN_AGREEING_RUNS && agreeing * 2 > rates.len()).then_some(median)
+        (agreeing >= MIN_AGREEING_RUNS && agreeing * 2 > runs_here).then_some(median)
     }
 }
 
@@ -108,5 +111,9 @@ mod tests {
         assert_eq!(CoinHistory::new(vec![run(5e15)]).expected(18, 2000), None);
         let split = CoinHistory::new(vec![run(5e15), run(5e15), run(5e18), run(5e18)]);
         assert_eq!(split.expected(18, 2000), None, "no majority");
+        let zeros = CoinHistory::new(vec![run(5e15), run(5e15), run(0.0), run(0.0)]);
+        assert_eq!(zeros.expected(18, 2000), None, "genuine zeros count");
+        let one_zero = CoinHistory::new(vec![run(5e15), run(5e15), run(0.0)]);
+        assert_eq!(one_zero.expected(18, 2000), Some(5e15));
     }
 }

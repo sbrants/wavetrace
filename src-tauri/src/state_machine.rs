@@ -286,9 +286,16 @@ impl DebouncedDissonance {
 /// Recent readings retained for the outlier-resistant median.
 const COIN_MEDIAN_WINDOW: usize = 5;
 
+/// Intro sprint shows a genuine `0/min` up to about this wave. Past it, a zero where
+/// recent runs were earning is a misread (covered or blank coin line).
+const FALSE_ZERO_AFTER_WAVE: u32 = 1800;
+
 /// Coin/min changes more slowly than wave; debounce and reject single-frame
 /// spikes. Once a reading is accepted, the *median* of the recent window is
 /// reported so a single parseable-but-wrong OCR value can't move the number.
+///
+/// Which suffix tier (T, q, Q, ...) a reading belongs to is decided by what recent runs
+/// earned at this wave ([`CoinHistory`]) when known, else by this run's own baseline.
 #[derive(Default)]
 struct DebouncedCoinRate {
     candidate: Option<f64>,
@@ -711,10 +718,6 @@ impl RunStateMachine {
         self.run.is_some()
     }
 
-    pub fn active_run_type(&self) -> Option<RunType> {
-        self.run.as_ref().map(|r| r.run_type)
-    }
-
     /// Recent runs of the active run's type, to validate coin/min readings against.
     pub fn set_coin_history(&mut self, history: CoinHistory) {
         self.coin_history = history;
@@ -879,14 +882,21 @@ impl RunStateMachine {
             self.last_seen_wave = Some(w);
         }
 
+        let wave_now = self.wave.confirmed.or(self.last_seen_wave);
+        let expected = self
+            .tier
+            .confirmed
+            .or(self.last_seen_tier)
+            .zip(wave_now)
+            .and_then(|(tier, wave)| self.coin_history.expected(tier, wave));
         match input.coin {
+            CoinReading::Rate(0.0)
+                if expected.is_some() && wave_now.is_some_and(|w| w > FALSE_ZERO_AFTER_WAVE) =>
+            {
+                // Misread: keep the last known rate, as for an unreadable line.
+                self.consecutive_total_coin_polls += 1;
+            }
             CoinReading::Rate(v) => {
-                let expected = self
-                    .tier
-                    .confirmed
-                    .or(self.last_seen_tier)
-                    .zip(self.wave.confirmed.or(self.last_seen_wave))
-                    .and_then(|(tier, wave)| self.coin_history.expected(tier, wave));
                 if let Some(confirmed) = self.coin_rate.feed(Some(v), expected) {
                     self.last_coin_rate = Some(confirmed);
                 }
@@ -1772,6 +1782,88 @@ mod tests {
             sm.poll(p(GameMode::Normal, 18, 505, CoinReading::Rate(rate)));
             assert!(sm.live_state().coin_per_minute.unwrap() > 9.0e15);
         }
+    }
+
+    /// After wave 1800, a zero where recent runs were earning keeps the last rate.
+    /// Before it, or without history, a sustained zero is still recorded.
+    #[test]
+    fn coin_rate_false_zero_rejected_after_intro_sprint() {
+        let zeros = |wave: u32, with_history: bool| {
+            let mut sm = RunStateMachine::new();
+            sm.resume_from_db(RunType::Farming, wave, Some(18), None);
+            if with_history {
+                sm.set_coin_history(history(&[(wave, 9.0e15)]));
+            }
+            feed2(&mut sm, p(GameMode::Normal, 18, wave, CoinReading::Rate(10.0e15)));
+            for _ in 0..5 {
+                sm.poll(p(GameMode::Normal, 18, wave, CoinReading::Rate(0.0)));
+            }
+            sm.live_state()
+        };
+        let held = zeros(1801, true);
+        assert_eq!(held.coin_per_minute, Some(10.0e15));
+        assert!(held.total_coin_warning, "a held rate must show as unavailable");
+        assert_eq!(zeros(1800, true).coin_per_minute, Some(0.0));
+        assert_eq!(zeros(1801, false).coin_per_minute, Some(0.0));
+    }
+
+    fn replay(sm: &mut RunStateMachine, json: &str) -> Vec<(u32, f64)> {
+        let frames: Vec<Vec<String>> = serde_json::from_str(json).unwrap();
+        let mut rows = Vec::new();
+        for lines in &frames {
+            for action in sm.poll(crate::classify::classify(lines)) {
+                if let Action::Snapshot {
+                    wave,
+                    coin_per_minute: Some(rate),
+                    ..
+                } = action
+                {
+                    rows.push((wave, rate));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Real OCR: the end of a run at 11.7q/min, then the next run's first coins.
+    /// Everything up to wave 1811 is under 1q/min; used to be recorded 1000x too high.
+    #[test]
+    fn replay_run_start_is_not_scaled_to_previous_run() {
+        let mut sm = RunStateMachine::new();
+        sm.resume_from_db(RunType::Farming, 7161, Some(18), None);
+        let rows = replay(
+            &mut sm,
+            include_str!("../../fixtures/coin_replay_carryover.json"),
+        );
+        let ramp: Vec<_> = rows
+            .iter()
+            .filter(|(wave, _)| (1800..=1811).contains(wave))
+            .collect();
+        assert!(ramp.len() >= 5, "{rows:?}");
+        assert!(
+            ramp.iter().all(|(_, rate)| *rate > 1e12 && *rate < 1e15),
+            "{ramp:?}"
+        );
+    }
+
+    /// Real OCR: scanning resumed on the total balance ("@ 8.09Q"), which locked the run
+    /// into T. The rate shows as 5-6q/min once visible again.
+    #[test]
+    fn replay_resume_on_balance_screen_reads_q() {
+        let mut sm = RunStateMachine::new();
+        sm.resume_from_db(RunType::Farming, 1979, Some(18), None);
+        let points: Vec<_> = (1980..2100).step_by(10).map(|w| (w, 4.4e15)).collect();
+        sm.set_coin_history(history(&points));
+        let rows = replay(
+            &mut sm,
+            include_str!("../../fixtures/coin_replay_resume_balance.json"),
+        );
+        let late: Vec<_> = rows.iter().filter(|(wave, _)| *wave >= 2035).collect();
+        assert!(late.len() >= 5, "{rows:?}");
+        assert!(
+            late.iter().all(|(_, rate)| (4e15..7e15).contains(rate)),
+            "{late:?}"
+        );
     }
 
     #[test]

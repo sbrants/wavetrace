@@ -215,7 +215,7 @@ The Intro Sprint card speeds up early waves. Gameplay UI remains similar to norm
 
 - Detect: OCR text `Intro Sprint` on screen
 - Track Tier, Wave, and coin/min as in normal mode
-- Coin rate may read `0/min` — that is valid; record `0` if confirmed
+- Coin rate may read `0/min` — that is valid; record `0` if confirmed. After wave 1800, a `0/min` where recent runs were earning is treated as a misread (see [Recent-run check](#recent-run-check))
 - Sprint does **not** end a run and does **not** block snapshots
 
 #### `tournament`
@@ -267,6 +267,16 @@ All parsed values are stored in normalized form in SQLite.
   1. Strip the `/min` suffix
   2. Extract numeric portion and unit suffix letter(s)
   3. Multiply numeric value by `10 ^ (suffix_index × 3)` using the suffix table below
+
+#### Recent-run check
+
+OCR often drops or misreads the suffix letter, which is wrong by a factor of 1000. Each rate is compared with recent runs (`coin_history.rs`) to pick the right suffix:
+
+- The last **5** finished runs of the same **run type** and **tier**, up to **7 days** old, with at least **50** coin/min snapshots
+- Compared at the **same wave** (nearest snapshot within 15 waves), because the rate grows by orders of magnitude within a run
+- Used only when at least **2** runs, and a majority (runs at `0/min` count against), agree on the suffix. Otherwise the current run's own confirmed rate is the reference
+- A `0/min` after **wave 1800** is ignored when this history exists: the last known rate is kept
+- The tracked rate is reset when a run ends, so one run's final rate never judges the next run's first readings
 
 **Suffix exponent table** (ordered array — index × 3 = exponent):
 

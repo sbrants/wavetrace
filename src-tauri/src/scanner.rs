@@ -226,7 +226,7 @@ impl Scanner {
                 None,
             ),
             ScanStartMode::ResumePrevious => {
-                let wave = self.prepare_resume(&conn)?;
+                let wave = prepare_resume(&conn, &self.current_run_id, &self.machine)?;
                 (Vec::new(), wave)
             }
         };
@@ -236,10 +236,15 @@ impl Scanner {
             }
         }
         if !start_actions.is_empty() {
-            apply_actions(&conn, &self.current_run_id, &start_actions, &log_path);
+            apply_actions(
+                &conn,
+                &self.current_run_id,
+                &self.machine,
+                &start_actions,
+                &log_path,
+            );
             notify_scanner_actions(&app, &start_actions, None, NotifyFrameContext::default());
         }
-        refresh_coin_history(&conn, &self.machine);
 
         let running = self.running.clone();
         let machine = self.machine.clone();
@@ -473,8 +478,13 @@ impl Scanner {
                             };
                             if !actions.is_empty() {
                                 stages.enter(Stage::Persisting);
-                                apply_actions(&conn, &current_run_id, &actions, &log_path);
-                                refresh_coin_history_on_start(&conn, &machine, &actions);
+                                apply_actions(
+                                    &conn,
+                                    &current_run_id,
+                                    &machine,
+                                    &actions,
+                                    &log_path,
+                                );
                                 stages.enter(Stage::Notifying);
                                 notify_scanner_actions(&app, &actions, Some(&full), frame_ctx);
                             }
@@ -510,30 +520,55 @@ impl Scanner {
         Ok(())
     }
 
-    fn prepare_resume(&self, conn: &rusqlite::Connection) -> Result<Option<u32>, String> {
-        let Some((id, run_type)) = db::latest_open_run(conn).map_err(|e| e.to_string())? else {
-            return Err("No run to resume — start a new run instead.".into());
-        };
-        let (last_wave, peak_tier) = db::snapshot_stats(conn, &id).map_err(|e| e.to_string())?;
-        let last_wave = last_wave.unwrap_or(0) as u32;
-        let run_type = RunType::from_db_str(&run_type);
-        let last_gc = db::latest_golden_combo(conn, &id)
-            .map_err(|e| e.to_string())?
-            .map(|(chance, caret, mult)| GoldenComboReading {
-                seen: true,
-                chance_percent: chance,
-                caret_count: Some(caret as u32),
-                multiplier: mult,
-            });
-        // Always re-sync from DB: the game may have advanced while the scanner was stopped.
-        self.machine.lock().unwrap().resume_from_db(
-            run_type,
-            last_wave,
-            peak_tier.map(|t| t as u32),
-            last_gc,
-        );
-        *self.current_run_id.lock().unwrap() = Some(id);
-        Ok(Some(last_wave))
+    /// The user changed a run's type: if it is the one being scanned, compare it with
+    /// runs of the new type from now on.
+    pub fn on_run_type_changed(&self, conn: &rusqlite::Connection, run_id: &str, run_type: &str) {
+        run_type_changed(conn, &self.current_run_id, &self.machine, run_id, run_type);
+    }
+}
+
+/// Point the state machine at the open run in the database, so scanning continues it.
+fn prepare_resume(
+    conn: &rusqlite::Connection,
+    current_run_id: &Arc<Mutex<Option<String>>>,
+    machine: &Arc<Mutex<RunStateMachine>>,
+) -> Result<Option<u32>, String> {
+    let Some((id, run_type)) = db::latest_open_run(conn).map_err(|e| e.to_string())? else {
+        return Err("No run to resume — start a new run instead.".into());
+    };
+    let (last_wave, peak_tier) = db::snapshot_stats(conn, &id).map_err(|e| e.to_string())?;
+    let last_wave = last_wave.unwrap_or(0) as u32;
+    let run_type = RunType::from_db_str(&run_type);
+    let last_gc = db::latest_golden_combo(conn, &id)
+        .map_err(|e| e.to_string())?
+        .map(|(chance, caret, mult)| GoldenComboReading {
+            seen: true,
+            chance_percent: chance,
+            caret_count: Some(caret as u32),
+            multiplier: mult,
+        });
+    // Always re-sync from DB: the game may have advanced while the scanner was stopped.
+    machine.lock().unwrap().resume_from_db(
+        run_type,
+        last_wave,
+        peak_tier.map(|t| t as u32),
+        last_gc,
+    );
+    load_coin_history(conn, machine, run_type);
+    *current_run_id.lock().unwrap() = Some(id);
+    Ok(Some(last_wave))
+}
+
+fn run_type_changed(
+    conn: &rusqlite::Connection,
+    current_run_id: &Arc<Mutex<Option<String>>>,
+    machine: &Arc<Mutex<RunStateMachine>>,
+    run_id: &str,
+    run_type: &str,
+) {
+    let is_current = current_run_id.lock().unwrap().as_deref() == Some(run_id);
+    if is_current {
+        load_coin_history(conn, machine, RunType::from_db_str(run_type));
     }
 }
 
@@ -886,8 +921,7 @@ fn apply_pipeline_result(
             };
             if !actions.is_empty() {
                 stages.enter(Stage::Persisting);
-                apply_actions(conn, current_run_id, &actions, log_path);
-                refresh_coin_history_on_start(conn, machine, &actions);
+                apply_actions(conn, current_run_id, machine, &actions, log_path);
                 stages.enter(Stage::Notifying);
                 notify_scanner_actions(app, &actions, Some(&full), frame_ctx);
             }
@@ -919,6 +953,7 @@ pub fn new_run_actions(
 pub fn apply_actions(
     conn: &rusqlite::Connection,
     current_run_id: &Arc<Mutex<Option<String>>>,
+    machine: &Arc<Mutex<RunStateMachine>>,
     actions: &[Action],
     _log_path: &std::path::Path,
 ) {
@@ -927,6 +962,7 @@ pub fn apply_actions(
             Action::StartRun { run_type } => {
                 // Drop stale tracking before start_run closes any open rows.
                 current_run_id.lock().unwrap().take();
+                load_coin_history(conn, machine, *run_type);
                 db::start_run(conn, run_type.as_str())
                     .map(|id| *current_run_id.lock().unwrap() = Some(id))
             }
@@ -997,29 +1033,18 @@ pub fn apply_actions(
     }
 }
 
-/// Load recent runs of the active run's type so coin/min can be checked against them.
-fn refresh_coin_history(conn: &rusqlite::Connection, machine: &Arc<Mutex<RunStateMachine>>) {
-    let run_type = machine.lock().unwrap().active_run_type();
-    let Some(run_type) = run_type else {
-        return;
-    };
-    match db::recent_coin_history(conn, run_type.as_str()) {
-        Ok(history) => machine.lock().unwrap().set_coin_history(history),
-        Err(e) => db::append_app_log(&format!("could not load coin/min history: {e}")),
-    }
-}
-
-fn refresh_coin_history_on_start(
+/// Load recent runs of this type so coin/min can be checked against them. On failure the
+/// history is cleared: another run type's rates are worse than none.
+fn load_coin_history(
     conn: &rusqlite::Connection,
     machine: &Arc<Mutex<RunStateMachine>>,
-    actions: &[Action],
+    run_type: RunType,
 ) {
-    if actions
-        .iter()
-        .any(|a| matches!(a, Action::StartRun { .. }))
-    {
-        refresh_coin_history(conn, machine);
-    }
+    let history = db::recent_coin_history(conn, run_type.as_str()).unwrap_or_else(|e| {
+        db::append_app_log(&format!("could not load coin/min history: {e}"));
+        Default::default()
+    });
+    machine.lock().unwrap().set_coin_history(history);
 }
 
 fn log_line(_dir: &std::path::Path, msg: &str) {
@@ -1243,7 +1268,107 @@ fn sleep_remainder(tick: Instant, interval_ms: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stage, StageTracker};
+    use super::*;
+
+    /// The scanner state the history code needs; a whole `Scanner` would link the GUI
+    /// runtime, which can't load in a test binary on Windows.
+    #[derive(Default)]
+    struct ScanState {
+        machine: Arc<Mutex<RunStateMachine>>,
+        current_run_id: Arc<Mutex<Option<String>>>,
+    }
+
+    impl ScanState {
+        fn change_type(&self, conn: &rusqlite::Connection, run_id: &str, run_type: &str) {
+            run_type_changed(conn, &self.current_run_id, &self.machine, run_id, run_type);
+        }
+    }
+
+    /// Two finished 5q/min runs, enough to be trusted as history.
+    fn add_runs(conn: &rusqlite::Connection, run_type: &str) {
+        for _ in 0..2 {
+            let id = db::start_run(conn, run_type).unwrap();
+            for wave in 1..=60 {
+                db::insert_snapshot(conn, &id, wave, Some(18), Some(5e15), None, None, None)
+                    .unwrap();
+            }
+            db::end_run(conn, &id, Some(60), Some(18)).unwrap();
+        }
+    }
+
+    /// A 5T/min reading is only corrected to 5q/min when history is loaded.
+    fn uses_history(scanner: &ScanState) -> bool {
+        let mut sm = scanner.machine.lock().unwrap();
+        for _ in 0..3 {
+            sm.poll(crate::state_machine::PollInput {
+                mode: crate::state_machine::GameMode::Normal,
+                tier: Some(18),
+                wave: Some(30),
+                coin: crate::parser::CoinReading::Rate(5e12),
+                wave_skip_overlay: Default::default(),
+                golden_combo: Default::default(),
+                dissonance: None,
+            });
+        }
+        sm.live_state().coin_per_minute == Some(5e15)
+    }
+
+    fn start(conn: &rusqlite::Connection, scanner: &ScanState, run_type: RunType) {
+        apply_actions(
+            conn,
+            &scanner.current_run_id,
+            &scanner.machine,
+            &[Action::StartRun { run_type }],
+            std::path::Path::new(""),
+        );
+    }
+
+    #[test]
+    fn coin_history_loads_when_a_run_starts() {
+        let conn = db::open_in_memory().unwrap();
+        add_runs(&conn, "farming");
+        let scanner = ScanState::default();
+        start(&conn, &scanner, RunType::Farming);
+        assert!(uses_history(&scanner));
+        // A different type must not keep the previous run's history.
+        let other = ScanState::default();
+        start(&conn, &other, RunType::Farming);
+        start(&conn, &other, RunType::Tournament);
+        assert!(!uses_history(&other));
+    }
+
+    #[test]
+    fn coin_history_loads_on_resume() {
+        let conn = db::open_in_memory().unwrap();
+        add_runs(&conn, "farming");
+        db::start_run(&conn, "farming").unwrap();
+        let scanner = ScanState::default();
+        prepare_resume(&conn, &scanner.current_run_id, &scanner.machine).unwrap();
+        assert!(uses_history(&scanner));
+    }
+
+    #[test]
+    fn coin_history_reloads_when_the_current_run_changes_type() {
+        let conn = db::open_in_memory().unwrap();
+        add_runs(&conn, "tournament");
+        let scanner = ScanState::default();
+        start(&conn, &scanner, RunType::Farming);
+        scanner.change_type(&conn, "another run", "tournament");
+        let id = scanner.current_run_id.lock().unwrap().clone().unwrap();
+        scanner.change_type(&conn, &id, "tournament");
+        assert!(uses_history(&scanner));
+    }
+
+    #[test]
+    fn coin_history_is_cleared_when_it_cannot_be_loaded() {
+        let conn = db::open_in_memory().unwrap();
+        add_runs(&conn, "farming");
+        let scanner = ScanState::default();
+        start(&conn, &scanner, RunType::Farming);
+        conn.execute_batch("ALTER TABLE snapshots RENAME TO moved").unwrap();
+        load_coin_history(&conn, &scanner.machine, RunType::Farming);
+        assert!(!uses_history(&scanner));
+    }
 
     #[test]
     fn stage_survives_the_atomic_round_trip() {

@@ -26,7 +26,7 @@ Standard commands live in `README.md` and `package.json`; the key ones:
 | Frontend deps | `npm install` | Run from repo root. |
 | Lint | `npm run lint` | ESLint on `src/`. One pre-existing warning is expected: an unused `eslint-disable` directive in `SettingsPage.tsx`. |
 | Frontend build | `npm run build` | `tsc` typecheck + Vite build. |
-| Rust tests | `cd src-tauri && cargo test --release` | 98 tests (parser, state machine, db, …). The Windows-only OCR `captured_corpus` tests do not run on Linux. |
+| Rust tests | `cd src-tauri && cargo test --release` | Parser, state machine, db, … (about 300 tests on Windows, fewer on Linux). The Windows-only OCR `captured_corpus` tests do not run on Linux. |
 | Run app (dev) | `npm run tauri dev` | Launches the GUI window. |
 
 ### Non-obvious gotchas
