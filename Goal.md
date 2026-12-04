@@ -274,7 +274,7 @@ OCR often drops or misreads the suffix letter, which is wrong by a factor of 100
 
 - The last **5** finished runs of the same **run type** and **tier**, up to **7 days** old, with at least **50** coin/min snapshots
 - Compared at the **same wave** (nearest snapshot within 15 waves), because the rate grows by orders of magnitude within a run
-- Used only when at least **2** runs, and a majority, agree on the suffix. Otherwise the current run's own confirmed rate is the reference
+- Used only when at least **2** runs, and a majority (runs at `0/min` count against), agree on the suffix. Otherwise the current run's own confirmed rate is the reference
 - A `0/min` after **wave 1800** is ignored when this history exists: the last known rate is kept
 - The tracked rate is reset when a run ends, so one run's final rate never judges the next run's first readings
 
