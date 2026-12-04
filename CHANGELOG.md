@@ -7,6 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.4.27] — 2026-12-04
+
+### Fixed
+
+- **Coin/min stuck 1000x too high or too low:** a whole run could be recorded in the wrong unit (T or Q instead of q). Readings are now checked against your recent runs of the same type and tier (the last 5, up to 7 days old) at the same wave, so a wrong value corrects itself during the run.
+- **First readings of a run:** the previous run's final rate no longer carries into the next run.
+- **Coin OCR:** a visible q or Q is no longer read as T, and a total balance such as 8.09Q is no longer recorded as a rate.
+
+---
+
 ## [0.4.26] — 2026-11-03
 
 ### Added
