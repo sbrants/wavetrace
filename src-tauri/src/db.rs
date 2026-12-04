@@ -1,5 +1,6 @@
 //! SQLite layer per Goal.md "Data model (SQLite MVP)".
 
+use crate::coin_history::{self, CoinHistory, RunCurve};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -434,6 +435,46 @@ pub fn latest_open_run(conn: &Connection) -> rusqlite::Result<Option<(String, St
         rusqlite::Error::QueryReturnedNoRows => Ok(None),
         other => Err(other),
     })
+}
+
+/// Coin/min curves of the latest finished runs of this type, newest first, ignoring
+/// runs too old or too short to compare against. See [`coin_history`].
+pub fn recent_coin_history(
+    conn: &Connection,
+    run_type: &str,
+) -> rusqlite::Result<CoinHistory> {
+    let cutoff = (Utc::now() - chrono::Duration::days(coin_history::MAX_AGE_DAYS)).to_rfc3339();
+    let mut runs_stmt = conn.prepare(
+        "SELECT id, COALESCE(peak_tier, (SELECT MAX(tier) FROM snapshots WHERE run_id = runs.id))
+         FROM runs
+         WHERE run_type = ?1 AND ended_at IS NOT NULL AND started_at >= ?2 AND coin_n >= ?3
+         ORDER BY started_at DESC LIMIT ?4",
+    )?;
+    let runs: Vec<(String, Option<u32>)> = runs_stmt
+        .query_map(
+            params![
+                run_type,
+                cutoff,
+                coin_history::MIN_SNAPSHOTS,
+                coin_history::MAX_RUNS as i64
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut points_stmt = conn.prepare(
+        "SELECT wave, coin_per_minute FROM snapshots
+         WHERE run_id = ?1 AND coin_per_minute IS NOT NULL",
+    )?;
+    let curves = runs
+        .into_iter()
+        .map(|(id, tier)| {
+            let points = points_stmt
+                .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(RunCurve { tier, points })
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(CoinHistory::new(curves))
 }
 
 pub fn start_run(conn: &Connection, run_type: &str) -> rusqlite::Result<String> {
@@ -1144,6 +1185,38 @@ mod tests {
         let added = run_rows_after(&conn, &run_id, first.cursor).unwrap();
         assert_eq!(added.snapshots.iter().map(|s| s.wave).collect::<Vec<_>>(), [3]);
         assert_eq!(added.wave_skips.iter().map(|s| s.at_wave).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn recent_coin_history_filters_type_and_age() {
+        let conn = open_in_memory().unwrap();
+        let add = |run_type: &str, rate: f64, age_days: i64| {
+            let id = start_run(&conn, run_type).unwrap();
+            for wave in 1..=60 {
+                insert_snapshot(&conn, &id, wave, Some(18), Some(rate), None, None, None).unwrap();
+            }
+            end_run(&conn, &id, Some(60), None).unwrap();
+            let started = (Utc::now() - chrono::Duration::days(age_days)).to_rfc3339();
+            conn.execute(
+                "UPDATE runs SET started_at = ?2 WHERE id = ?1",
+                params![id, started],
+            )
+            .unwrap();
+        };
+        for _ in 0..2 {
+            add("farming", 5.0, 1);
+        }
+        for _ in 0..3 {
+            add("farming", 7.0e9, 30);
+            add("tournament", 9.0e9, 0);
+        }
+        let h = recent_coin_history(&conn, "farming").unwrap();
+        assert_eq!(h.expected(18, 30), Some(5.0));
+        start_run(&conn, "farming").unwrap();
+        assert!(recent_coin_history(&conn, "dissonance_attack")
+            .unwrap()
+            .expected(18, 30)
+            .is_none());
     }
 
     #[test]

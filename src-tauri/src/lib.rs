@@ -6,6 +6,7 @@ pub mod capture;
 #[cfg(windows)]
 pub mod capture_session;
 pub mod classify;
+pub mod coin_history;
 pub mod commands;
 pub mod db;
 pub mod debug_package;
