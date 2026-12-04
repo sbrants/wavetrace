@@ -95,10 +95,7 @@ fn is_plausible_rate(body: &str, raw: &str) -> bool {
         return false;
     };
     // Cash /min line ($ stripped by OCR): "6.9M/min" — not the coin rate.
-    if !has_coin_icon_prefix(raw) && !is_rate_tier_suffix(&suffix) {
-        return false;
-    }
-    true
+    has_coin_icon_prefix(raw) || is_rate_tier_suffix(&suffix)
 }
 
 /// Fix common OCR confusions inside numeric coin bodies (e.g. `3A8T` -> `348T`).
@@ -423,10 +420,7 @@ fn is_plausible_balance_fragment(fragment: &str, full_line: &str) -> bool {
         }
         return true;
     }
-    if has_coin_icon_prefix(full_line) && matches!(suffix.as_str(), "q" | "Q") {
-        return true;
-    }
-    false
+    has_coin_icon_prefix(full_line) && matches!(suffix.as_str(), "q" | "Q")
 }
 
 /// Parse a total-coin balance from OCR when `/min` is absent (Goal.md `total_coin`).
